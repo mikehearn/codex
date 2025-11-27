@@ -605,7 +605,7 @@ fn apply_hunks_to_files(hunks: &[Hunk]) -> anyhow::Result<AffectedPaths> {
                 move_path,
                 chunks,
             } => {
-                let AppliedPatch { new_contents, .. } =
+                let AppliedPatch { new_contents, original_contents } =
                     derive_new_contents_from_chunks(path, chunks)?;
                 if let Some(dest) = move_path {
                     if let Some(parent) = dest.parent()
@@ -621,9 +621,12 @@ fn apply_hunks_to_files(hunks: &[Hunk]) -> anyhow::Result<AffectedPaths> {
                         .with_context(|| format!("Failed to remove original {}", path.display()))?;
                     modified.push(dest.clone());
                 } else {
-                    std::fs::write(path, new_contents)
-                        .with_context(|| format!("Failed to write file {}", path.display()))?;
-                    modified.push(path.clone());
+                    // Only write when contents actually change to avoid spurious "M" and reindent churn.
+                    if new_contents != original_contents {
+                        std::fs::write(path, new_contents)
+                            .with_context(|| format!("Failed to write file {}", path.display()))?;
+                        modified.push(path.clone());
+                    }
                 }
             }
         }
@@ -754,7 +757,92 @@ fn compute_replacements(
         }
 
         if let Some(start_idx) = found {
-            replacements.push((start_idx, pattern.len(), new_slice.to_vec()));
+            // Determine whether the match only succeeded due to indent-insensitive matching.
+            let matched_slice: &[String] =
+                &original_lines[start_idx..start_idx.saturating_add(pattern.len())];
+
+            // Helpers to examine indentation.
+            fn leading_ws(s: &str) -> &str {
+                let bytes = s.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                    i += 1;
+                }
+                &s[..i]
+            }
+            fn trim_leading<'a>(s: &'a str) -> &'a str {
+                let bytes = s.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                    i += 1;
+                }
+                &s[i..]
+            }
+
+            // Compare with leading whitespace ignored; collect baseline indents.
+            let mut leading_ws_differs = false;
+            let mut all_leading_equal_when_trimmed = true;
+            let mut pattern_min_ws: Option<&str> = None;
+            let mut matched_min_ws: Option<&str> = None;
+            for (pat, got) in pattern.iter().zip(matched_slice.iter()) {
+                // Skip completely empty lines for baseline.
+                if trim_leading(pat).is_empty() && trim_leading(got).is_empty() {
+                    continue;
+                }
+                let pat_ws = leading_ws(pat);
+                let got_ws = leading_ws(got);
+                if pat_ws != got_ws {
+                    leading_ws_differs = true;
+                }
+                if trim_leading(pat) != trim_leading(got) {
+                    all_leading_equal_when_trimmed = false;
+                }
+                pattern_min_ws = match pattern_min_ws {
+                    None => Some(pat_ws),
+                    Some(curr) => Some(if pat_ws.len() < curr.len() { pat_ws } else { curr }),
+                };
+                matched_min_ws = match matched_min_ws {
+                    None => Some(got_ws),
+                    Some(curr) => Some(if got_ws.len() < curr.len() { got_ws } else { curr }),
+                };
+            }
+
+            // Prepare new segment and adjust indent baseline if needed.
+            let mut adjusted_new: Vec<String> = new_slice.to_vec();
+            let should_adjust_indent =
+                leading_ws_differs && all_leading_equal_when_trimmed && pattern_min_ws.is_some() && matched_min_ws.is_some();
+            if should_adjust_indent {
+                let base_pat = pattern_min_ws.unwrap();
+                let base_got = matched_min_ws.unwrap().to_string();
+                for line in &mut adjusted_new {
+                    // Only adjust lines with content.
+                    if trim_leading(line).is_empty() {
+                        continue;
+                    }
+                    if line.starts_with(base_pat) {
+                        let rest = &line[base_pat.len()..];
+                        *line = format!("{base_got}{rest}");
+                    } else {
+                        // Fallback: normalise any leading ws to the matched file baseline.
+                        let lw = leading_ws(line).len();
+                        let rest = line[lw..].to_string();
+                        *line = format!("{base_got}{rest}");
+                    }
+                }
+            }
+
+            // If replacement is a no-op after adjustment, skip scheduling it.
+            if adjusted_new.len() == matched_slice.len()
+                && adjusted_new
+                    .iter()
+                    .zip(matched_slice.iter())
+                    .all(|(a, b)| a == b)
+            {
+                line_index = start_idx + pattern.len();
+                continue;
+            }
+
+            replacements.push((start_idx, pattern.len(), adjusted_new));
             line_index = start_idx + pattern.len();
         } else {
             return Err(ApplyPatchError::ComputeReplacements(format!(
