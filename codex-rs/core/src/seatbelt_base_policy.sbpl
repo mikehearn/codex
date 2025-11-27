@@ -70,6 +70,7 @@
   (sysctl-name-prefix "kern.proc.pgrp.")
   (sysctl-name-prefix "kern.proc.pid.")
   (sysctl-name-prefix "net.routetable.")
+  (sysctl-name-prefix "machdep.cpu.")
 )
 
 ; Allow Java to set CPU type grade when required
@@ -92,4 +93,29 @@
 
 (allow mach-lookup
   (global-name "com.apple.PowerManagement.control")
+)
+
+; Allow querying ARG_MAX via sysconf -> sysctl kern.argmax
+; Gradle needs this.
+(allow sysctl-read
+  (sysctl-name-prefix "kern.argmax")
+)
+
+; Allow advisory file locks:
+; - fcntl(2) advisory locks (F_GETLK, F_SETLK, F_SETLKW) via system-fcntl
+; - flock(2) via SYS_flock
+(when (defined? 'system-fcntl)
+  (allow system-fcntl
+    (fcntl-command F_GETLK)
+    (fcntl-command F_SETLK)
+    (fcntl-command F_SETLKW)))
+
+(when (defined? 'syscall-unix)
+  (allow syscall-unix
+    (syscall-number SYS_flock)))
+
+
+; Let Apple APIs and other code log to Console.app, which helps with diagnosing other failures.
+(allow mach-lookup
+  (global-name "com.apple.diagnosticd")
 )
